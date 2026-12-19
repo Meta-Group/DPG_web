@@ -6,7 +6,7 @@ at http://machinelearning.inginf.units.it/DPG_web/ (`meta-group.github.io/DPG_we
 | Path | What |
 |---|---|
 | `static/index.html`, `static/assets/` | Landing page: what DPG is, `pip install dpg`, quickstart, links to the [docs](https://dpg.readthedocs.io/), citation |
-| `static/sandbox/` | Sandbox: an in-browser DPG notebook (below) |
+| `static/sandbox/` | Sandbox: an in-browser DPG notebook, and its copilot (below) |
 | `static/sandbox/counterfactuals/` | The Sandbox's Counterfactuals tab: DPG-CF counterfactual explanations in the browser (below) |
 | `scripts/vendor_dpg_cf.py` | Refreshes the copy of DPG-CF that the Counterfactuals page runs |
 | `static/dashboard/` | W&B run viewer frontend (below) |
@@ -78,6 +78,25 @@ cd static/sandbox/counterfactuals
 ../../../.venv/bin/python -c "import json, dpg_cf_app as a; a.load_dataset('{\"preset\": \"diabetes\"}'); \
   a.train('{}'); print(json.loads(a.generate('{\"index\": 1, \"target\": 0}'))['metrics'])"
 ```
+
+## Sandbox: copilot
+
+Both Sandbox pages have a copilot, **Dot** (`static/sandbox/copilot.js`, `copilot.css`): a sidebar chat that
+answers questions about DPG and DPG-CF and works the page it is on. On the DPG notebook it sets parameters, edits,
+adds and runs cells and runs scratch code (through `window.DPGSandbox` in `notebook.js`); on Counterfactuals it
+loads a dataset, trains, sets the instance, target and rules and generates (through `window.DPGCounterfactuals` in
+`counterfactuals/cf.js`), so the page shows every change. Files dropped on the chat or picked with its paperclip
+(CSV/TSV/TXT, or a zip of them) go to Python's working directory; `sandbox_files.py` describes and unpacks them
+and runs the Counterfactuals page's scratch code. Code the model writes is checked against an import allowlist
+(numpy, pandas, scikit-learn, dpg, DPG-CF, ...) before it runs.
+
+The model runs behind **DPG_llm_worker** (private repo `Meta-Group/DPG_llm_worker`, a Cloudflare Worker that holds
+the MiniMax key, rate-limits per IP and per day, and adds excerpts of the DPG papers and library source to each
+prompt). The copilot appears only when that worker answers `/health`, so the pages work unchanged without it. To
+try a local worker (`npx wrangler dev --port 8799` in DPG_llm_worker), serve `static/` on `localhost:8060` (an
+allowed origin) and set `window.DPG_COPILOT_URL = "http://localhost:8799"` before `copilot.js` loads (a browser
+test's init script, or a temporary `<script>` above it in the page). What a visitor types, what the page shows
+and what the copilot reads of an uploaded file are sent to the model; the chat's footer says so.
 
 ## W&B run viewer
 

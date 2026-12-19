@@ -37,9 +37,11 @@
   let query = { index: null, target: null };
   let rules = {};
   let busy = false;
+  let csvName = null;   // the CSV in Python's working directory that the "Your CSV file" option loads
 
   // ---- worker ----------------------------------------------------------------
-  const worker = new Worker("worker.js", { type: "module" });
+  // a fresh URL each time: browsers keep a worker's script cached even through a hard reload (see ../notebook.js)
+  const worker = new Worker(`worker.js?t=${Date.now()}`, { type: "module" });
   const pending = new Map();
   let nextId = 1, kernelInfo = "", readyResolve;
   const ready = new Promise((resolve) => (readyResolve = resolve));
@@ -102,7 +104,7 @@
   // ---- step 1: data and model ---------------------------------------------------
   function datasetSpec() {
     if (datasetSel.value !== "csv") return { preset: datasetSel.value };
-    return { csv: "upload.csv", target: targetSel.value };
+    return { csv: csvName, target: targetSel.value };
   }
 
   async function loadDataset() {
@@ -111,7 +113,7 @@
     $("#target-field").hidden = !isCsv || !targetSel.options.length;
     data = null;
     invalidate("model");
-    if (isCsv && !csvInput.files.length) {
+    if (isCsv && !csvName) {
       $("#dataset-note").textContent = "Choose a CSV file with a header row. Numeric columns become features.";
       updateButtons();
       return;
@@ -591,6 +593,7 @@
     if (!file) return;
     const buf = await file.arrayBuffer();
     worker.postMessage({ type: "file", name: "upload.csv", bytes: buf.slice(0) });
+    csvName = "upload.csv";
     const header = new TextDecoder().decode(buf.slice(0, 65536)).split(/\r?\n/)[0] || "";
     const cols = parseHeader(header);
     targetSel.innerHTML = cols.map((c) => `<option>${esc(c)}</option>`).join("");
@@ -663,8 +666,188 @@
     return cols.filter((c) => c !== "");
   }
 
+  // ---- API for the copilot (../copilot.js) --------------------------------------------
+  // The copilot works the page the way a visitor does (form fields, buttons), so the page shows every change;
+  // it reads the page through snapshot().
+  const spot = (nodes) => {
+    nodes = [nodes].flat().filter(Boolean);
+    if (nodes[0]) {
+      const r = nodes[0].getBoundingClientRect();
+      if (r.top < 70 || r.bottom > innerHeight) nodes[0].scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "center" });
+    }
+    for (const n of nodes) {
+      clearTimeout(n._spot);
+      n.classList.add("sb-active");
+      n._spot = setTimeout(() => n.classList.remove("sb-active"), 2500);
+    }
+  };
+  const fieldOf = (id) => $(`#${id}`)?.closest(".field");
+  const bound = (b) => (b ? `${b.min == null ? "(-inf" : `[${fmt(b.min)}`}, ${b.max == null ? "inf)" : `${fmt(b.max)}]`}` : "no interval");
+  const errorText = (node) => node.querySelector(".out-error")?.innerText.trim();
+
+  function datasetText() {
+    if (!data) return "Dataset: none loaded.";
+    const name = datasetSel.value === "csv" ? `CSV ${csvName}` : datasetSel.selectedOptions[0].text;
+    return `Dataset: ${name}; ${data.rows} rows, target "${data.target}", classes ${data.classes.map((c) => `${c.id} ${c.name} (${c.count})`).join(", ")}.\n` +
+      `Features: ${data.features.join(", ")}.${data.notes.length ? `\nNotes: ${data.notes.join(" ")}` : ""}`;
+  }
+  function modelText() {
+    const form = ["n_estimators", "max_depth", "max_features", "min_impurity_decrease", "random_state", "decimal_threshold"]
+      .map((id) => `${id}=${$(`#${id}`).value === "" ? "all" : $(`#${id}`).value}`).join(", ");
+    if (!model) return `Model form: ${form}. Not trained.`;
+    const stale = modelOut.classList.contains("stale") ? " The form changed since: train again to apply." : "";
+    const lines = model.class_names.map((n, c) => {
+      const b = model.constraints[c];
+      return `  ${c} ${n}: ${b ? Object.entries(b).map(([f, v]) => `${f} ${bound(v)}`).join("; ") : "no DPG constraints"}`;
+    });
+    return `Model form: ${form}.${stale}\nRandom forest: train accuracy ${pct(model.train_accuracy)} (${model.n_train} rows), ` +
+      `test accuracy ${pct(model.test_accuracy)} (${model.n_test} rows); DPG + constraints ${fmt(model.dpg_time, 2)} s.\n` +
+      `DPG class intervals (the only model knowledge DPG-CF uses):\n${lines.join("\n")}`;
+  }
+  function queryText() {
+    if (!model) return "";
+    const names = model.class_names, row = model.test.find((r) => r.i === query.index);
+    const inst = row
+      ? `Instance #${row.i}: ${data.features.map((f, j) => `${f}=${fmt(row.values[j])}`).join(", ")}; predicted ${names[row.pred]} (${pct(row.conf)}), true ${names[row.true]}.`
+      : "Instance: none selected.";
+    const ruled = Object.entries(rules).filter(([, r]) => r !== "free").map(([f, r]) => `${f} ${r}`);
+    const adv = ["diversity_lambda", "overgeneration_factor", "min_probability_margin"].map((id) => `${id}=${$(`#${id}`).value}`).join(", ");
+    // a short list of other instances to choose from, balanced over the predicted classes
+    const sample = names.flatMap((_, c) => model.test.filter((r) => r.pred === c).slice(0, 6))
+      .map((r) => `#${r.i} ${names[r.pred]} ${pct(r.conf)}${r.pred !== r.true ? " (wrong)" : ""}`);
+    return `${inst}\nTarget class: ${query.target == null ? "none" : `${query.target} ${names[query.target]}`}. ` +
+      `Rules (others free): ${ruled.join(", ") || "none"}.\nSearch: k=${$("#k").value}, seed=${$("#seed").value}, ` +
+      `close_intervals=${$("#close").checked}, ${adv}.\nSome test instances (${model.test.length} listed): ${sample.join(", ")}.`;
+  }
+  function resultText() {
+    if (!result) return "Result: none yet.";
+    const r = result, names = r.class_names, m = r.metrics;
+    const stale = resultOut.classList.contains("stale") ? " (settings changed since: generate again to update)" : "";
+    if (!r.counterfactuals.length) return `Result${stale}: no counterfactual found for #${r.params.index} → ${names[r.target]}.`;
+    const cfs = r.counterfactuals.map((cf, j) =>
+      `  CF ${j + 1}: ${cf.changed.map((f) => `${f} ${fmt(r.original[f])}→${fmt(cf.values[f])}`).join(", ") || "no change"}; ` +
+      `predicted ${names[cf.pred]}, P(target) ${pct(cf.proba[r.target])}${cf.valid ? "" : ", NOT valid"}${cf.actionable ? "" : ", NOT actionable"}`);
+    const metric = (k, d = 2) => (m[k] == null ? "–" : fmt(m[k], d));
+    return `Result${stale}: #${r.params.index} ${names[r.original_class]} → ${names[r.target]}; ${m.returned} of ${m.requested} returned in ` +
+      `${fmt(m.runtime, 2)} s; base counterfactual from stage ${r.stage.number} (${r.stage.name}).\n` +
+      `Metrics: validity ${pct(m.validity)}, actionability ${pct(m.actionability)}, sparsity ${metric("sparsity")}, ` +
+      `distance ${metric("distance")}, diversity ${metric("diversity")}, implausibility ${metric("implausibility")}.\n${cfs.join("\n")}`;
+  }
+
+  window.DPGCounterfactuals = {
+    snapshot: () => [`Python: ${kernelEl.dataset.state}.`, datasetText(), modelText(), queryText(), resultText()].filter(Boolean).join("\n\n"),
+    busy: () => busy,
+    // a sandbox_files helper in the page's Python (JSON in, JSON out)
+    helper: async (fn, args) => { await started; return call(fn, args); },
+    addFile(name, buf) {
+      name = name.replace(/[^\w.\- ()]/g, "_");
+      worker.postMessage({ type: "file", name, bytes: buf.slice(0) });
+      return name;
+    },
+    async loadData({ preset, file, target_column: target = "" }) {
+      await started;
+      if (busy) throw new Error("the page is busy");
+      if (!preset === !file) throw new Error("give either preset or file");
+      if (preset) {
+        if (!presets[preset]) throw new Error(`no preset ${preset}; there are ${Object.keys(presets).filter((k) => !k.startsWith("_")).join(", ")}`);
+        datasetSel.value = preset;
+        targetSel.innerHTML = "";
+      } else {
+        csvName = file;
+        datasetSel.value = "csv";
+        targetSel.innerHTML = target ? `<option>${esc(target)}</option>` : "";
+      }
+      spot(fieldOf("dataset"));
+      await loadDataset();
+      if (!data) throw new Error(errorText(modelOut) || "loading the dataset failed");
+      if (file) {
+        targetSel.innerHTML = data.columns.map((c) => `<option>${esc(c)}</option>`).join("");
+        targetSel.value = data.target;
+        $("#target-field").hidden = false;
+      }
+      await train();
+      if (!model) throw new Error(errorText(modelOut) || "training failed");
+      return `${datasetText()}\n\n${modelText()}`;
+    },
+    async train(params = {}) {
+      await started;
+      if (busy) throw new Error("the page is busy");
+      if (!data) throw new Error("no dataset loaded");
+      const ids = ["n_estimators", "max_depth", "max_features", "min_impurity_decrease", "random_state", "decimal_threshold"];
+      for (const [k, v] of Object.entries(params)) {
+        if (!ids.includes(k)) throw new Error(`no model setting ${k}; there are ${ids.join(", ")}`);
+        const input = $(`#${k}`);
+        if (k === "max_features") {
+          const value = v == null || v === "all" || v === "" ? "" : String(v);
+          if (![...input.options].some((o) => o.value === value)) input.append(new Option(value, value));
+          input.value = value;
+        } else input.value = String(v);
+      }
+      spot(Object.keys(params).map(fieldOf));
+      modelOut.classList.remove("stale");
+      $("#query").classList.remove("stale");
+      await train();
+      if (!model) throw new Error(errorText(modelOut) || "training failed");
+      return modelText();
+    },
+    setQuery(q) {
+      if (!model) throw new Error("train a model first");
+      const names = model.class_names, touched = [];
+      if (q.index != null) {
+        const row = model.test.find((r) => r.i === q.index);
+        if (!row) throw new Error(`instance #${q.index} is not in the listed test instances (${model.test.length}, numbered ${model.test[0]?.i}-${model.test.at(-1)?.i})`);
+        const filter = $("#pred-filter");
+        if (filter.value !== "" && +filter.value !== row.pred) filter.value = "";
+        selectRow(q.index);
+        renderRows();
+        touched.push($(`#rows tr[data-i="${q.index}"]`));
+      }
+      if (q.target != null) {
+        const row = model.test.find((r) => r.i === query.index);
+        if (!(q.target >= 0 && q.target < names.length)) throw new Error(`target must be a class index 0-${names.length - 1}`);
+        if (row && row.pred === q.target) throw new Error(`instance #${row.i} is already predicted ${names[q.target]}`);
+        query.target = q.target;
+        renderTargets();
+        touched.push($("#targets"));
+      }
+      if (q.actionability) {
+        const allowed = RULES.map(([v]) => v);
+        for (const [f, r] of Object.entries(q.actionability)) {
+          if (!data.features.includes(f)) throw new Error(`no feature ${f}; there are ${data.features.join(", ")}`);
+          if (!allowed.includes(r)) throw new Error(`rule ${r} for ${f}: use one of ${allowed.join(", ")}`);
+        }
+        Object.assign(rules, q.actionability);
+        renderRules();
+        touched.push(...Object.keys(q.actionability).map((f) => $(`#rules select[data-f="${CSS.escape(f)}"]`)?.closest(".cf-rule")));
+      }
+      if (q.k != null) { $("#k").value = Math.min(10, Math.max(1, q.k)); $("#k-out").textContent = $("#k").value; touched.push(fieldOf("k")); }
+      if (q.seed != null) { $("#seed").value = q.seed; touched.push(fieldOf("seed")); }
+      if (q.close_intervals != null) { $("#close").checked = !!q.close_intervals; touched.push(fieldOf("close")); }
+      for (const id of ["diversity_lambda", "overgeneration_factor", "min_probability_margin"]) {
+        if (q[id] == null) continue;
+        $(`#${id}`).value = q[id];
+        $(`#${id}`).dataset.touched = "1";
+        $(".cf-adv").open = true;
+        touched.push(fieldOf(id));
+      }
+      spot(touched);
+      markStale();
+      updateButtons();
+      return queryText();
+    },
+    async generate() {
+      await started;
+      if (busy) throw new Error("the page is busy");
+      if (!model || query.index == null || query.target == null) throw new Error("pick an instance and a target class first");
+      $("#generate-hint").textContent = "";
+      await generate();
+      if (!result) throw new Error(errorText(resultOut) || "generation failed");
+      return resultText();
+    },
+  };
+
   // ---- start: load the default preset and train it as soon as Python is up --------
-  ready.then(async () => {
+  const started = ready.then(async () => {
     try {
       const info = await run("presets", undefined, "Loading presets…");
       defaults = info._cf_defaults;
