@@ -94,8 +94,8 @@ The model runs behind **DPG_llm_worker** (private repo `Meta-Group/DPG_llm_worke
 the MiniMax key, rate-limits per IP and per day, and adds excerpts of the DPG papers and library source to each
 prompt). The copilot appears only when that worker answers `/health`, so the pages work unchanged without it. To
 try a local worker (`npx wrangler dev --port 8799` in DPG_llm_worker), serve `static/` on `localhost:8060` (an
-allowed origin) and set `window.DPG_COPILOT_URL = "http://localhost:8799"` before `copilot.js` loads (e.g. from
-the browser console, then reload) or with a browser test's init script. What a visitor types, what the page shows
+allowed origin) and set `window.DPG_COPILOT_URL = "http://localhost:8799"` before `copilot.js` loads (a browser
+test's init script, or a temporary `<script>` above it in the page). What a visitor types, what the page shows
 and what the copilot reads of an uploaded file are sent to the model; the chat's footer says so.
 
 ## W&B run viewer
