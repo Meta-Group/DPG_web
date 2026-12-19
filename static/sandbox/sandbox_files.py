@@ -14,9 +14,12 @@ import io
 import json
 import os
 import re
+import sys
+import time
 import traceback
 
 MAX_UNZIPPED = 200 * 2**20  # bytes unpacked from one uploaded archive
+TIME_LIMIT = 30  # seconds the copilot's own code may run (Pyodide can't be interrupted from the page)
 _NOT_UPLOADS = {"dpg_sandbox.py", "sandbox_files.py", "dpg_cf_app.py", "iris.csv"}
 
 
@@ -93,6 +96,39 @@ def peek(name: str, lines: int = 5, width: int = 300) -> None:
 _scratch: dict = {"__name__": "__main__"}
 
 
+class TimeLimit(BaseException):
+    """Raised into the copilot's code when it runs past its time limit (a BaseException, so `except Exception`
+    in that code doesn't swallow it)."""
+
+
+@contextlib.contextmanager
+def time_limit(seconds: float = TIME_LIMIT):
+    """Stop the code run inside after `seconds`. The page can't interrupt Pyodide (that needs cross-origin
+    isolation, which GitHub Pages can't give), so a trace function checks the clock: on every line of code
+    compiled from a string (the copilot's code, a notebook cell) and on every Python call elsewhere."""
+    end = time.monotonic() + seconds
+
+    def check():
+        if time.monotonic() > end:
+            raise TimeLimit(f"stopped after {seconds:g} s: the copilot's code must finish within {seconds:g} s; "
+                            "use a smaller sample or grid")
+
+    def local(frame, event, arg):
+        check()
+        return local
+
+    def call(frame, event, arg):
+        check()
+        return local if frame.f_code.co_filename.startswith("<") else None
+
+    previous = sys.gettrace()
+    sys.settrace(call)
+    try:
+        yield
+    finally:
+        sys.settrace(previous)
+
+
 def run_scratch(spec_json: str) -> str:
     """{"code": ...} -> {"ok": bool, "outs": [...]}: run code in a namespace that persists between calls, with the
     printed output and the value of a trailing expression returned as the notebook's output records."""
@@ -102,7 +138,7 @@ def run_scratch(spec_json: str) -> str:
     try:
         tree = ast.parse(code, "<copilot>")
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf), time_limit():
             exec(compile(tree, "<copilot>", "exec"), _scratch)
             value = eval(compile(ast.Expression(last.value), "<copilot>", "eval"), _scratch) if last else None
         if buf.getvalue():

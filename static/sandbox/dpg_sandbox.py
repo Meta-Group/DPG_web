@@ -273,8 +273,9 @@ def _setup() -> None:
     plt.show = lambda *args, **kwargs: _flush_figures()
 
 
-async def run_cell(code: str, count: int) -> bool:
-    """Run one notebook cell; the value of a trailing expression is displayed, as in Jupyter."""
+async def run_cell(code: str, count) -> bool:
+    """Run one notebook cell; the value of a trailing expression is displayed, as in Jupyter. count "copilot" is
+    the copilot's scratch code, which has a time limit (sandbox_files.time_limit)."""
     import contextlib
     from pyodide.code import eval_code_async
 
@@ -284,7 +285,12 @@ async def run_cell(code: str, count: int) -> bool:
     linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)  # source lines in tracebacks
     out, err = _Stream("stdout"), _Stream("stderr")
     ok = True
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    if count == "copilot":
+        import sandbox_files
+        limit = sandbox_files.time_limit()
+    else:
+        limit = contextlib.nullcontext()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), limit:
         try:
             result = await eval_code_async(code, globals=_namespace, return_mode="last_expr", filename=filename)
             out.flush(); err.flush()
