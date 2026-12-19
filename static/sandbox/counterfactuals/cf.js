@@ -321,14 +321,34 @@
     renderResult();
   }
 
+  // Rules that keep a feature of the instance outside the target class's DPG interval, so that no counterfactual
+  // inside the intervals can respect them: a fixed feature outside it, or one that may only move away from it.
+  function blockers(r) {
+    const out = [], name = r.class_names[r.target];
+    for (const [f, rule] of Object.entries(r.rules)) {
+      const b = r.bounds.target[f], v = r.original[f];
+      if (!b || rule === "free") continue;
+      const below = b.min != null && v < b.min, above = b.max != null && v > b.max;
+      const where = `the ${name} interval ${bound(b)}`;
+      if (rule === "no_change" && (below || above)) out.push({ f, rule, text: `is fixed at ${fmt(v)}, outside ${where}` });
+      else if (rule === "non_decreasing" && above) out.push({ f, rule, text: `may only increase, but ${fmt(v)} is already above ${where}` });
+      else if (rule === "non_increasing" && below) out.push({ f, rule, text: `may only decrease, but ${fmt(v)} is already below ${where}` });
+    }
+    return out;
+  }
+
   function renderResult() {
     const r = result, names = r.class_names, m = r.metrics;
     const tgt = `${swatch(r.target)}<strong>${esc(names[r.target])}</strong>`;
     const orig = `${swatch(r.original_class)}<strong>${esc(names[r.original_class])}</strong>`;
     const summary = el("div", "cf-summary");
     if (!r.counterfactuals.length) {
-      summary.innerHTML = `<p>No counterfactual found for instance #${r.params.index} (${orig} → ${tgt}).</p>
-        <p>Try freeing more features, unchecking a direction rule, or another seed.</p>`;
+      const blocking = blockers(r);
+      const why = blocking.map((b) => `<li><code>${esc(b.f)}</code> ${esc(b.text)}</li>`).join("");
+      summary.innerHTML = `<p>No counterfactual found for instance #${r.params.index} (${orig} → ${tgt}).</p>` + (why
+        ? `<p>These rules keep a feature outside the ${tgt} interval of the DPG, where DPG-CF looks for counterfactuals:</p>
+          <ul>${why}</ul><p>Free ${blocking.length > 1 ? "these rules" : "this rule"}, or pick another instance or target.</p>`
+        : "<p>Try freeing more features, unchecking a direction rule, or another seed.</p>");
       resultOut.replaceChildren(summary);
       return;
     }
@@ -723,7 +743,12 @@
     if (!result) return "Result: none yet.";
     const r = result, names = r.class_names, m = r.metrics;
     const stale = resultOut.classList.contains("stale") ? " (settings changed since: generate again to update)" : "";
-    if (!r.counterfactuals.length) return `Result${stale}: no counterfactual found for #${r.params.index} → ${names[r.target]}.`;
+    if (!r.counterfactuals.length) {
+      const why = blockers(r).map((b) => `${b.f} (${b.rule}) ${b.text}`);
+      return `Result${stale}: no counterfactual found for #${r.params.index} → ${names[r.target]}. ` + (why.length
+        ? `Why: these rules keep a feature outside the target class's DPG interval, where DPG-CF searches: ${why.join("; ")}.`
+        : "No rule keeps a feature outside the target class's DPG intervals; freeing a rule, another seed or other search settings may help.");
+    }
     const cfs = r.counterfactuals.map((cf, j) =>
       `  CF ${j + 1}: ${cf.changed.map((f) => `${f} ${fmt(r.original[f])}→${fmt(cf.values[f])}`).join(", ") || "no change"}; ` +
       `predicted ${names[cf.pred]}, P(target) ${pct(cf.proba[r.target])}${cf.valid ? "" : ", NOT valid"}${cf.actionable ? "" : ", NOT actionable"}`);
